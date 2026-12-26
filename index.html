@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="de"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Liederbingo</title>
+<style>
+:root{--bg:#1d1638;--fg:#fff;--card:#2e2556;--c:#ffd23f}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:17px/1.45 system-ui,sans-serif;padding:16px;max-width:520px;margin:auto}
+h1{font-size:2rem;margin:.2em 0}
+button,input,select,textarea{font:inherit;border-radius:10px;border:0;padding:12px;width:100%;margin:4px 0}
+button{background:var(--card);color:var(--fg);cursor:pointer}
+button.main{background:#fff;color:#1d1638;font-weight:700}
+button:focus-visible{outline:3px solid #ffd23f}
+#disc{aspect-ratio:1;max-width:300px;margin:16px auto;border-radius:50%;background:var(--c);color:#111;display:grid;place-items:center;text-align:center;padding:24px;font-size:1.7rem;font-weight:800}
+.row{display:flex;gap:8px}
+[hidden]{display:none!important}
+</style></head><body>
+<h1>Liederbingo</h1>
+<p id="msg" role="status"></p>
+
+<section id="setup">
+  <input id="cid" placeholder="Spotify Client-ID">
+  <button class="main" id="login">Mit Spotify anmelden</button>
+  <div id="logged" hidden>
+    <input id="pl" placeholder="Link eurer gemeinsamen Playlist">
+    <button id="load">Playlist laden</button>
+    <button id="top">Meine Lieblingslieder dazunehmen</button>
+    <button id="other">Anderen Mitspieler anmelden</button>
+    <p id="count"></p>
+    <details><summary>Kategorien und Farben ändern</summary>
+      <p>Je Zeile: Name;Farbe</p><textarea id="cats" rows="5"></textarea>
+    </details>
+    <button class="main" id="start">Spiel starten</button>
+    <button id="reset">Gespielte Lieder zurücksetzen</button>
+    <button id="clear">Liederliste leeren</button>
+  </div>
+</section>
+
+<section id="game" hidden>
+  <div id="disc">Kategorie wählen</div>
+  <button class="main" id="spin">Kategorie auslosen</button>
+  <select id="pick" aria-label="Kategorie selbst wählen"></select>
+  <button class="main" id="play">Lied abspielen</button>
+  <div class="row"><button id="pause">Pause / weiter</button><button id="skip">Kennt keiner</button></div>
+  <button id="reveal">Lösung zeigen</button>
+  <div id="sol" hidden>
+    <h2 id="title"></h2><p id="artist"></p><p id="yeartext"></p>
+    <label>Jahr korrigieren<input id="year" type="number"></label>
+  </div>
+  <button id="back">Zurück zum Start</button>
+</section>
+
+<script src="https://sdk.scdn.co/spotify-player.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const get=(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d}catch{return d}};
+const set=(k,v)=>localStorage.setItem(k,JSON.stringify(v));
+const say=t=>$('msg').textContent=t;
+const redirect=location.origin+location.pathname;
+let pool=get('pool',{}),played=get('played',[]),years=get('years',{}),tok=get('tok',null);
+let song=null,cat=null,player=null,device=null;
+
+async function login(){
+  const id=$('cid').value.trim(); if(!id) return say('Bitte zuerst die Client-ID eintragen.');
+  set('cid',id);
+  const v=btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(48)))).replace(/[+/=]/g,'x');
+  set('verifier',v);
+  const h=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(v));
+  const ch=btoa(String.fromCharCode(...new Uint8Array(h))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=/g,'');
+  location='https://accounts.spotify.com/authorize?'+new URLSearchParams({
+    client_id:id,response_type:'code',redirect_uri:redirect,code_challenge_method:'S256',code_challenge:ch,show_dialog:'true',
+    scope:'streaming user-read-email user-read-private user-modify-playback-state user-top-read playlist-read-private playlist-read-collaborative'});
+}
+async function token(params){
+  const r=await fetch('https://accounts.spotify.com/api/token',{method:'POST',body:new URLSearchParams({client_id:get('cid'),...params})});
+  const j=await r.json();
+  if(!r.ok){tok=null;set('tok',null);throw Error('Bitte neu anmelden ('+(j.error_description||j.error)+')')}
+  tok={a:j.access_token,r:j.refresh_token||tok?.r,exp:Date.now()+(j.expires_in-60)*1000};set('tok',tok);
+}
+async function access(){
+  if(!tok) throw Error('Bitte anmelden.');
+  if(Date.now()>tok.exp) await token({grant_type:'refresh_token',refresh_token:tok.r});
+  return tok.a;
+}
+async function api(path,opt={}){
+  const r=await fetch('https://api.spotify.com/v1'+path,{...opt,headers:{Authorization:'Bearer '+await access(),'Content-Type':'application/json'}});
+  if(!r.ok) throw Error('Spotify-Fehler '+r.status+(r.status==403?': Ist dieses Konto in der App freigeschaltet und Premium?':''));
+  const t=await r.text(); try{return JSON.parse(t)}catch{return {}}
+}
+function add(t){
+  if(!t?.uri?.startsWith('spotify:track:'))return;
+  pool[t.uri]={title:t.name,artist:t.artists.map(a=>a.name).join(', '),year:(t.album?.release_date||'').slice(0,4),comp:t.album?.album_type=='compilation'};
+}
+function count(){
+  const n=Object.keys(pool).length;
+  $('count').textContent=n+' Lieder im Topf, '+Object.keys(pool).filter(u=>!played.includes(u)).length+' noch nicht gespielt.';
+}
+async function loadPlaylist(){
+  const id=$('pl').value.match(/playlist[/:]([A-Za-z0-9]+)/)?.[1];
+  if(!id) throw Error('Das ist kein Playlist-Link.');
+  set('pl',$('pl').value);
+  for(let o=0;;o+=50){
+    const j=await api(`/playlists/${id}/items?limit=50&offset=${o}`);
+    if(!j.items) throw Error('Spotify gibt den Inhalt dieser Playlist nicht frei. Meldet euch mit dem Konto an, dem sie gehört.');
+    j.items.forEach(i=>add(i.item?.uri?i.item:i.track));
+    if(!j.next)break;
+  }
+  set('pool',pool);count();say('Playlist geladen.');
+}
+async function loadTop(){
+  const j=await api('/me/top/tracks?limit=50&time_range=long_term');
+  j.items.forEach(add);set('pool',pool);count();say(j.items.length+' Lieblingslieder hinzugefügt.');
+}
+
+window.onSpotifyWebPlaybackSDKReady=()=>{};
+async function ensurePlayer(){
+  if(device)return;
+  if(!window.Spotify) throw Error('Spotify-Player lädt noch. Gleich nochmal tippen.');
+  if(!player){
+    player=new Spotify.Player({name:'Liederbingo',getOAuthToken:cb=>access().then(cb),volume:.8});
+    player.addListener('ready',e=>{device=e.device_id;say('Player bereit. Tippe auf „Lied abspielen“.')});
+    player.addListener('not_ready',()=>device=null);
+    ['initialization_error','authentication_error','account_error','playback_error'].forEach(n=>player.addListener(n,e=>say(e.message)));
+    player.connect();
+  }
+  player.activateElement();
+}
+async function play(){
+  if(!cat) throw Error('Erst eine Kategorie wählen.');
+  player?.activateElement();
+  await ensurePlayer();
+  if(!device) return say('Player verbindet sich. Gleich nochmal tippen.');
+  const left=Object.keys(pool).filter(u=>!played.includes(u));
+  if(!left.length) throw Error('Alle Lieder sind gespielt.');
+  song=left[Math.floor(Math.random()*left.length)];
+  await api('/me/player/play?device_id='+device,{method:'PUT',body:JSON.stringify({uris:[song]})});
+  played.push(song);set('played',played);
+  $('sol').hidden=true;say('Läuft. Schreibt eure Lösung auf!');
+}
+const cats=()=>$('cats').value.split('\n').map(l=>l.split(';')).filter(p=>p[0].trim()).map(p=>({n:p[0].trim(),c:(p[1]||'#fff').trim()}));
+function choose(i){
+  cat=cats()[i];if(!cat)return;
+  $('disc').textContent=cat.n;$('disc').style.background=cat.c;$('pick').value=i;
+  $('sol').hidden=true;player?.pause();
+}
+function solution(){
+  if(!song)return say('Es läuft noch kein Lied.');
+  const s=pool[song]||{},y=years[song]||s.year;
+  $('title').textContent=s.title;$('artist').textContent=s.artist;$('year').value=y;
+  $('yeartext').textContent='Jahr: '+y+(cat.n.includes('±3')?` (richtig von ${+y-3} bis ${+y+3})`:'')+(s.comp&&!years[song]?'. Achtung, Sampler: Jahr bitte prüfen.':'');
+  $('sol').hidden=false;
+}
+const on=(id,fn)=>$(id).onclick=async()=>{try{say('');await fn()}catch(e){say(e.message)}};
+on('login',login);on('other',login);on('load',loadPlaylist);on('top',loadTop);on('play',play);on('reveal',solution);
+on('pause',()=>player?.togglePlay());
+on('skip',async()=>{if(!song)return;delete pool[song];set('pool',pool);song=null;player?.pause();await play()});
+on('spin',()=>choose(Math.floor(Math.random()*cats().length)));
+on('start',async()=>{
+  if(!Object.keys(pool).length) throw Error('Ladet zuerst Lieder.');
+  set('cats',$('cats').value);
+  $('pick').replaceChildren(...cats().map((c,i)=>new Option(c.n,i)));
+  $('setup').hidden=true;$('game').hidden=false;await ensurePlayer();
+});
+on('back',()=>{player?.pause();$('game').hidden=true;$('setup').hidden=false;count()});
+on('reset',()=>{played=[];set('played',played);count()});
+on('clear',()=>{pool={};set('pool',pool);count()});
+$('pick').onchange=e=>choose(+e.target.value);
+$('year').onchange=e=>{years[song]=e.target.value;set('years',years);solution()};
+
+$('cid').value=get('cid','');$('pl').value=get('pl','');
+$('cats').value=get('cats','Erscheinungsjahr;#ffd23f\nInterpret;#ff6b9a\nSongtitel;#4cc9f0\nJahr ±3;#80e27e');
+(async()=>{
+  const code=new URLSearchParams(location.search).get('code');
+  if(code){
+    history.replaceState(null,'',redirect);
+    try{await token({grant_type:'authorization_code',code,redirect_uri:redirect,code_verifier:get('verifier')});say('Angemeldet.')}catch(e){say(e.message)}
+  }
+  $('logged').hidden=!tok;count();
+})();
+</script></body></html>
