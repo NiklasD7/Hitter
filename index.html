@@ -209,7 +209,7 @@ function startTimer(){
   tick=setInterval(()=>{
     if(halted)return;
     $('timer').textContent=--rest;
-    if(rest>0){if(rest<=3)tone(880,.18,0,'sine',.4);return}
+    if(rest>0){if(rest<=3)tone(880,.18,0,'sine',.6);return}
     halt();$('timer').textContent='Zeit um!';
     player?.pause();
     if(again)later=setTimeout(()=>{later=null;player?.resume()},5000);
